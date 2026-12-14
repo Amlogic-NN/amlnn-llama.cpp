@@ -55,7 +55,7 @@ flowchart LR
 - NNSDK：v1.2.0 or higher
 - Model: GGUF with Q4_0/Q8_0 quantization
 - Disk space: 1-4GB free for each model compiling
-- OS: Amlbian (Debian)
+- OS: Armbian (Debian)
 
 ## 2. Usage
 
