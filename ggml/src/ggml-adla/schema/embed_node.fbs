@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Amlogic, Inc.
+
+// Configuration of the embedding lookup node.
+//
+// The node takes token ids from ggml (inp_tokens), reads the quantized token
+// embedding weight directly from its ggml allocation, and writes the f16 rows
+// into a graph dmabuf. The weight pointer and its ggml type are supplied by the
+// model adapter before the first run; the plan only records which weight to use.
+namespace ggml_adla.node.embed;
+
+table EmbedCfg {
+  weight_name:string;
+  scale:float = 1.0;
+  n_threads:int = 0;
+}
+
+root_type EmbedCfg;

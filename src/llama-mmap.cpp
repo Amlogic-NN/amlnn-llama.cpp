@@ -482,7 +482,15 @@ struct llama_mmap::impl {
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
+#ifdef GGML_USE_ADLA
+        // Private: model files are opened read-only and the weights are never
+        // meant to be written, but a path that does write (in-place transforms,
+        // adapters) must not touch the file. The mapping stays PROT_READ, so
+        // such a write still fails loudly instead of corrupting the file.
+        int flags = MAP_PRIVATE;
+#else
         int flags = MAP_SHARED;
+#endif
         if (numa) { prefetch = 0; }
 #ifdef __linux__
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {

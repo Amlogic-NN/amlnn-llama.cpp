@@ -333,6 +333,16 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+#ifdef GGML_USE_ADLA
+    // EmbeddingGemma2 is a non-causal encoder: the whole sequence must be one
+    // ubatch so every query sees all keys. Reject mismatched sizes up front.
+    if (model.arch == LLM_ARCH_GEMMA_EMBEDDING2 &&
+        (cparams.n_ctx != cparams.n_batch || cparams.n_batch != cparams.n_ubatch)) {
+        throw std::runtime_error(format("embeddinggemma2 requires n_ctx == n_batch == n_ubatch "
+                                        "(got n_ctx=%u n_batch=%u n_ubatch=%u)",
+                                        cparams.n_ctx, cparams.n_batch, cparams.n_ubatch));
+    }
+#endif
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -444,6 +454,31 @@ llama_context::llama_context(
             throw std::runtime_error("failed to initialize CPU backend");
         }
         backends.emplace_back(backend_cpu);
+
+#ifdef GGML_USE_ADLA
+        // A backend that compiles static shapes can cap the micro-batch: the ADLA
+        // NPU gains nothing above 256 rows and sizes its device buffers from
+        // n_ubatch. Decoder-only, so the encoder / non-causal "n_ubatch >=
+        // n_tokens" assertions cannot be hit.
+        if (cparams.causal_attn && !llama_model_has_encoder(&model)) {
+            for (auto & backend : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                auto * max_ubatch_fn = reg ? (uint32_t (*)(void))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_adla_max_ubatch") : nullptr;
+                if (!max_ubatch_fn) {
+                    continue;
+                }
+                const uint32_t cap = max_ubatch_fn();
+                if (cap > 0 && cparams.n_ubatch > cap) {
+                    LLAMA_LOG_INFO("%s: n_ubatch capped to %u by backend %s (requested %u)\n",
+                                   __func__, cap, ggml_backend_reg_name(reg), cparams.n_ubatch);
+                    cparams.n_ubatch = cap;
+                }
+                break;
+            }
+        }
+#endif
 
         // create a list of the set_n_threads functions in the backends
         for (auto & backend : backends) {
@@ -2858,6 +2893,17 @@ llm_graph_cb llama_context::graph_get_cb() const {
         if (ubatch.n_tokens < 32 || full_offload) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
                 const auto & dev_layer = model.dev_layer(il);
+#ifdef GGML_USE_ADLA
+                // ACCEL-only setups (e.g. the ADLA backend) do not appear in
+                // model.devices, so dev_layer is the CPU. Pinning norm/l_last
+                // to CPU there splits the graph at every layer boundary into
+                // tiny per-piece subgraphs; skip the force so the whole graph
+                // is delivered to the ACCEL backend in one piece.
+                if (dev_layer == nullptr ||
+                    ggml_backend_dev_type(dev_layer) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    return;
+                }
+#endif
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {

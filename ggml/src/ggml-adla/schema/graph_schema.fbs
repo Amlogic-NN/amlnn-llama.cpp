@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Amlogic, Inc.
+
+// Serialized form of an ggml-adla inference graph (a plan).
+//
+// Saved on x86 next to the ADLA compile as <gguf base name>_<digest>.plan, then
+// verified and loaded on the board. The plan carries the wiring and the node
+// configuration (the artifact name and hash of every NPU node included), so the
+// board does not run the old detection path; AdlaNode::Init still opens and
+// validates each artifact through its cfg.
+//
+// Shape rule: every shape here is NHWC (ADLA order), and it is a description
+// only. The byte size is not serialized because it is not known at plan time
+// (context length and ubatch come from the run). The dtype and the allocator are
+// runtime negotiation results and are not in the plan; the fallback type comes
+// from the node port tables. A shape entry may carry a placeholder that the
+// runtime replaces:
+//
+//   -8192   (0xffffe000)  M, the ubatch size
+//   -16384  (0xffffc000)  C, the context length
+//
+// These placeholders are a serialization rule of this schema, not a rule of
+// ITensor: at run time a tensor always has a concrete shape.
+// Namespace note: not adla.*, because the compiler SDK already owns that one and
+// a generated table must never collide with it. Not ggml_adla.graph either: the
+// engine's Graph class lives there and the schema has a Graph table.
+namespace ggml_adla.plan;
+
+enum TensorKind : int { Const = 0, Input, Output, Buffer, State, External, Aux, AuxRows }
+
+table Tensor {
+    name: string (required);
+    role: TensorKind = Buffer;
+    shape: [int32];
+    // View of another tensor: memory starts at parent[ view_row_offset ] for a
+    // 2-D parent (row stride = product of parent.shape[1..] elements), or at
+    // offset bytes when view_row_offset is 0. Empty parent = root tensor.
+    parent: string;
+    view_row_offset: int32 = 0;
+    offset: uint64 = 0;
+}
+
+// Batch 0 means the tensor serves every batch size. Phase 0 means the binding applies
+// to every phase of the node, N means only phase N does.
+table Binding {
+    port: string (required);
+    tensor: string (required);
+    batch: int32 = 0;
+    phase: int32 = 0;
+}
+
+// A copy the graph hands to an AdlaNode outside the port bindings: the node copies
+// one artifact output into this graph tensor after every run. The destination row
+// comes from the rows AuxRows tensor, which the runtime fills from ggml (for Qwen3,
+// attn_inp_k_idxs); the plan carries no per-step row offset. The tensor is a graph
+// owned region, not a port.
+table ExtraBinding {
+    node: string (required);
+    port: string (required);
+    tensor: string (required);   // Aux: destination region
+    rows: string;                // AuxRows: per-token row index (I32 [n]), may be empty
+    row_bytes: int32 = 0;        // 0 = derive from the destination shape
+}
+
+// One entry of the program: run this node with this phase binding. The same node may
+// appear several times, once per phase. Batch 0 runs with the graph batch; a
+// positive batch runs just this step at that batch (e.g. a one-token LM head
+// after a multi-token prefill).
+table Step {
+    node: uint32;
+    phase: int32 = 0;
+    batch: int32 = 0;
+}
+
+// One NPU node runs exactly one artifact. The cfg bytes of an NPU node carry
+// this table. A NEON node type declares its own cfg table in its own fbs: NEON
+// nodes are a family, each one has its own configuration.
+table NpuCfg {
+    artifact: string (required);
+    hash: [ubyte];
+    weights: [string];
+    // ports the artifact keeps as state: they must not appear in the node port table
+    // (the model owns those regions and feeds them through ExportStateTensors)
+    state_tensors: [string];
+    custom_ops: [string];
+}
+
+table Node {
+    name: string (required);
+    executor: string (required);
+    cfg: [ubyte];
+    bindings: [Binding];
+}
+
+// The ggml boundary of a graph. Inputs and outputs map a graph tensor to the
+// external name the ggml side knows. An input may carry one of the generic pack
+// rules below; Tensor means the bridge reads it directly.
+enum IoKind : byte {
+    Tensor = 0,
+    Tokens = 1,   // I32 token ids, cloned to the plan batch
+    Pos = 2,      // I32 positions, cloned to the plan batch
+    Mask = 3,     // F32/F16 query-major mask [n_kv, M], packed and cloned
+    Rows = 4,     // I64 KV row indices, narrowed to I32 and cloned
+    OutIds = 5,   // I32 output row ids (count entries)
+    KvPool = 6,   // ggml dmabuf KV block borrowed as the plan KV pool
+    Weight = 7,   // raw ggml weight for a node (tensor is the target node)
+    Mode = 8,     // I32 0=token lookup, 1=embd split; runtime fills from ggml inputs
+}
+
+table Io {
+    tensor: string (required);  // graph tensor; for Weight, the target node name
+    external: string;           // ggml tensor name the runtime knows
+    required: bool = true;
+    is_input: bool = true;
+    kind: IoKind = Tensor;
+    count: int32 = 0;
+}
+
+table Graph {
+    version: uint32 = 1;
+    tensors: [Tensor];
+    nodes: [Node];
+    order: [uint32];
+    steps: [Step];
+    io: [Io];
+    extra: [ExtraBinding];
+    // Execution policy for partial ubatches. recurrent: the plan contains
+    // recurrent state, so a partial ubatch runs actual tokens instead of being
+    // padded to a bucket. tail_start: first step of the output tail block
+    // (tail MLP + Gather + LMH); 0 means there is no tail block. A partial
+    // prefill skips the tail block for tokens that produce no output.
+    recurrent: bool = false;
+    tail_start: int32 = 0;
+}
+
+table Plan {
+    version: uint32 = 1;
+    model: string (required);   // gguf base name
+    digest: string;             // digest of the serialized graph, cheap: no artifact hashing
+    graph: Graph;
+}
+
+root_type Plan;
+file_identifier "ADLP";

@@ -16259,6 +16259,9 @@ static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {
     /* .get_proc_address = */ NULL,
 };
 
+#ifdef GGML_ADLA_EMBED_VULKAN
+__attribute__ ((visibility ("default")))
+#endif
 ggml_backend_reg_t ggml_backend_vk_reg() {
     static ggml_backend_reg reg = {
         /* .api_version = */ GGML_BACKEND_API_VERSION,
@@ -16429,7 +16432,13 @@ bool ggml_vk_intel_windows_driver_in_range(uint32_t driver_version, uint32_t low
 #endif
 }
 
+#ifdef GGML_ADLA_EMBED_VULKAN
+// ggml-vulkan is compiled into the ADLA backend: do not export a second GPU
+// backend, so llama only sees ADLA and drives the Vulkan sink internally.
+GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg();
+#else
 GGML_BACKEND_DL_IMPL(ggml_backend_vk_reg)
+#endif
 
 
 // out-of-lined header method definitions

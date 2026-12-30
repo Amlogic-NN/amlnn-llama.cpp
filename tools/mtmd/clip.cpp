@@ -1,4 +1,7 @@
 #include "clip.h"
+#ifdef GGML_USE_ADLA
+#include "adla_vision.h"
+#endif
 #include "clip-impl.h"
 #include "clip-model.h"
 #include "clip-graph.h"
@@ -26,6 +29,22 @@
 #include <array>
 #include <functional>
 #include <float.h>
+
+#ifdef GGML_USE_ADLA
+bool clip_adla_vision_input = false;
+
+// Set the input-only mode for the recursive clip_encode call and restore it on
+// every exit path.
+struct clip_adla_vision_input_guard {
+    explicit clip_adla_vision_input_guard(bool value = true) : saved(clip_adla_vision_input) {
+        clip_adla_vision_input = value;
+    }
+    ~clip_adla_vision_input_guard() {
+        clip_adla_vision_input = saved;
+    }
+    bool saved;
+};
+#endif
 
 struct clip_logger_state g_logger_state = {clip_log_callback_default, NULL};
 
@@ -4102,6 +4121,12 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
     clip_ctx * ctx_audio = nullptr;
     clip_ctx * ctx_gen_audio = nullptr;
 
+#ifdef GGML_USE_ADLA
+    // The tower artifact is named after this file's identity, so tell the backend
+    // which mmproj it serves before anything asks whether a tower exists.
+    adla_vision_set_model_path(fname);
+#endif
+
     try {
         clip_model_loader loader(fname,
             /* skip_tensors */ false,
@@ -4110,6 +4135,22 @@ struct clip_init_result clip_init(const char * fname, struct clip_context_params
         bool skip_audio = false;
 
         if (loader.has_vision) {
+#ifdef GGML_USE_ADLA
+            // Host compile mode builds the tower next to the text artifacts.
+            // Runtime-only loads never build as a side effect.
+            const char * compile_only = getenv("GGML_ADLA_COMPILE_ONLY");
+            const char * vtower_env = getenv("GGML_ADLA_VTOWER");
+            if (compile_only && (compile_only[0] == '1' || compile_only[0] == 'y' || compile_only[0] == 'Y') &&
+                !(vtower_env && vtower_env[0] == '0')) {
+                if (!adla_vision_build(fname)) {
+                    throw std::runtime_error("ADLA vision tower compile failed");
+                }
+                // Compile-only tower runs are one-shot: exit before the chat
+                // path loads a text model or applies a chat template.
+                fflush(nullptr);
+                _Exit(0);
+            }
+#endif
             ctx_vision = new clip_ctx(ctx_params);
             loader.load_hparams(ctx_vision->model, CLIP_MODALITY_VISION);
             loader.load_tensors(*ctx_vision);
@@ -4179,6 +4220,11 @@ void clip_free(clip_ctx * ctx) {
         return;
     }
     delete ctx;
+#ifdef GGML_USE_ADLA
+    // The mmproj that named the NPU tower is gone: release its contexts now
+    // (unbind, free the driver memory, destroy) instead of at process exit.
+    adla_vision_unload();
+#endif
 }
 
 const char * clip_patch_merge_type(const struct clip_ctx * ctx) {
@@ -4589,6 +4635,127 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     const clip_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
+#ifdef GGML_USE_ADLA
+    // Qwen3-VL vision tower on the ADLA NPU: 32x32 single bucket (1024 patches).
+    // The patch+position embedding comes from the CPU graph stopped at
+    // inp_pos_emb (the port's own patchify/PE code), the 24 blocks + merger run
+    // as .adla artifacts, and the 4-row merge is host side.
+    // Production default: on whenever the backend has an artifact for this
+    // bucket (GGML_ADLA_VTOWER=0 turns it off). The artifact lives in
+    // GGML_ADLA_OUTPUT_DIR next to the text artifacts, distinguished by name.
+    const char * vtower_env = getenv("GGML_ADLA_VTOWER");
+    const bool vtower_enabled = !(vtower_env && vtower_env[0] == '0');
+    const int vt_patch_size = ctx->model.hparams.patch_size;
+    const int vt_img_w = imgs.entries[0].nx(), vt_img_h = imgs.entries[0].ny();
+    const int vt_pw = vt_img_w / vt_patch_size;
+    const int vt_ph = vt_img_h / vt_patch_size;
+    const int vt_n_pos = vt_pw * vt_ph;
+    // Hard safety cap: the NPU tower's largest subgraph is 1024x1024 pixels
+    // (64x64 patches). Anything larger stays on the CPU tower.
+    const bool vt_size_ok = vt_img_w <= 1024 && vt_img_h <= 1024;
+    if (vtower_enabled && !clip_adla_vision_input &&
+        ctx->model.proj_type == PROJECTOR_TYPE_QWEN3VL && params->out_embd &&
+        n_batch_cur == 1) {
+        const int n_merge = ctx->model.hparams.n_merge > 0 ? ctx->model.hparams.n_merge : 2;
+        const int n_hidden = ctx->model.hparams.n_embd;
+        const int n_embd = clip_n_mmproj_embd(ctx);        // 8192
+        if (n_merge == 2 && vt_n_pos > 0 && vt_pw % 2 == 0 && vt_ph % 2 == 0 && vt_size_ok &&
+            adla_vision_available(vt_n_pos, vt_pw, vt_ph)) {
+            // The input-only pass sizes the buffer from the graph shape.
+            std::vector<float> inp((size_t) vt_n_pos * n_hidden, 0.0f);
+            {
+                clip_encode_params p2 = *params;
+                p2.out_embd = &inp;
+                clip_adla_vision_input_guard input_guard;
+                const bool ok = clip_encode(ctx, &p2);
+                if (!ok || inp.empty()) {
+                    LOG_ERR("%s: NPU tower: patch embedding pass failed\n", __func__);
+                    return false;
+                }
+            }
+            // m-rope positions, same cell-major layout as the projector builder:
+            // four consecutive tokens are one 2x2 merged cell, planes (y,x,y,x).
+            // The input-only pass already hands over the patch embedding in this order.
+            const int mbw = vt_pw / 2, mbh = vt_ph / 2;
+            std::vector<int32_t> pos((size_t) vt_n_pos * 4, 0);
+            int ptr = 0;
+            for (int by = 0; by < mbh; by++) {
+                for (int bx = 0; bx < mbw; bx++) {
+                    for (int sub = 0; sub < 4; sub++) {
+                        const int y = 2 * by + sub / 2;
+                        const int x = 2 * bx + sub % 2;
+                        pos[ptr]                = y;
+                        pos[vt_n_pos + ptr]     = x;
+                        pos[2 * vt_n_pos + ptr] = y;
+                        pos[3 * vt_n_pos + ptr] = x;
+                        ptr++;
+                    }
+                }
+            }
+            std::vector<float> emb((size_t) (vt_n_pos / 4) * n_embd);
+            if (!adla_vision_encode(inp.data(), pos.data(), vt_n_pos, vt_pw, vt_ph, emb.data())) {
+                LOG_ERR("%s: NPU tower encode failed\n", __func__);
+                return false;
+            }
+            params->out_embd->assign(emb.begin(), emb.end());
+            LOG_DBG("%s: NPU tower ok, %zu values\n", __func__, emb.size());
+            return true;
+        }
+    }
+
+    // MiniCPM-V 4.7 (minicpmv4_6/4_7 projector): the input-only pass hands over
+    // the post patch+PE tensor [pw*ph, 1152] in patch grid order; the artifact
+    // packs it cell-major, runs the 27 pre-norm blocks (split by the vit_merger
+    // for the scale_factor 4 mmproj), the final 2x2 merge and the mm head, and
+    // returns the mmproj embedding. The separator rows build_suffix appends are
+    // host side, so they are added here.
+    if (vtower_enabled && !clip_adla_vision_input &&
+        (ctx->model.proj_type == PROJECTOR_TYPE_MINICPMV4_6 ||
+         ctx->model.proj_type == PROJECTOR_TYPE_MINICPMV4_7) &&
+        params->out_embd && n_batch_cur == 1) {
+        const int patch_size = ctx->model.hparams.patch_size;
+        const int img_w = imgs.entries[0].nx(), img_h = imgs.entries[0].ny();
+        const int pw = img_w / patch_size, ph = img_h / patch_size;
+        const int n_merge = ctx->model.hparams.n_merge;
+        const int n_embd = clip_n_mmproj_embd(ctx);
+        // the ViT hidden width: the merger's LayerNorm weights are 4 * hidden
+        const int n_hidden = ctx->model.mm_input_norm_w ? (int) ctx->model.mm_input_norm_w->ne[0] / 4 : 0;
+        const int n_pos = pw * ph;
+        const int n_tok = (pw / n_merge) * (ph / n_merge);
+        if (n_merge > 0 && n_hidden > 0 && n_pos > 0 && n_tok > 0 &&
+            adla_vision_available_mcpm47(n_merge)) {
+            std::vector<float> inp((size_t) n_pos * n_hidden, 0.0f);
+            bool input_ok = false;
+            {
+                clip_encode_params p2 = *params;
+                p2.out_embd = &inp;
+                clip_adla_vision_input_guard input_guard;
+                input_ok = clip_encode(ctx, &p2);
+                input_ok = input_ok && !inp.empty();
+            }
+            const std::vector<int> & suf = clip_suffix_rows(imgs.entries[0].suffix_type);
+            std::vector<float> emb((size_t) (n_tok + suf.size()) * n_embd, 0.0f);
+            if (input_ok && adla_vision_encode_mcpm47(inp.data(), pw, ph, n_merge, emb.data())) {
+                for (size_t i = 0; i < suf.size(); i++) {
+                    const int idx = suf[i];
+                    GGML_ASSERT(ctx->model.tok_embd_sep && idx < ctx->model.tok_embd_sep->ne[1]);
+                    ggml_backend_tensor_get(ctx->model.tok_embd_sep,
+                                            emb.data() + (size_t) (n_tok + i) * n_embd,
+                                            (size_t) idx * ctx->model.tok_embd_sep->nb[1],
+                                            (size_t) n_embd * sizeof(float));
+                }
+                params->out_embd->assign(emb.begin(), emb.end());
+                LOG_DBG("%s: NPU mcpm47 tower ok, %zu values (merge %d)\n", __func__, emb.size(), n_merge);
+                return true;
+            }
+            // the artifact did not cover this grid (or the input pass failed): the CPU
+            // tower below is slower but correct, so do not fail the request
+            LOG_WRN("%s: NPU mcpm47 tower unavailable for %dx%d patches, using the CPU tower\n",
+                    __func__, pw, ph);
+        }
+    }
+#endif // GGML_USE_ADLA
+
     // [QWEN_VIDEO] for video models, the batch dimension is used as temporal dimension for merged frames
     if (!ctx->support_batch && n_batch_cur > clip_model_n_temporal_merge(ctx)) {
         LOG_ERR("%s: batch size %d exceeds maximum supported batch/temporal-merge size %d\n", __func__, n_batch_cur, clip_model_n_temporal_merge(ctx));
@@ -4597,7 +4764,14 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
 
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!ctx->is_allocated) {
+#ifdef GGML_USE_ADLA
+        // Warm up with the full graph even from the input-only pass, so the CPU
+        // tower stays usable as a fallback.
+        clip_adla_vision_input_guard warmup_guard(false);
         clip_model_loader::warmup(*ctx, *params->imgs);
+#else
+        clip_model_loader::warmup(*ctx, *params->imgs);
+#endif
     }
 
     if (params->seed != ctx->rng_seed) {
@@ -4630,6 +4804,12 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     auto get_inp_tensor = [&gf](const char * name) {
         ggml_tensor * inp = ggml_graph_get_tensor(gf, name);
         if (inp == nullptr) {
+#ifdef GGML_USE_ADLA
+            if (clip_adla_vision_input) {
+                LOG_DBG("%s: tensor %s absent in the input-only graph\n", __func__, name);
+                return (ggml_tensor *) nullptr;
+            }
+#endif
             GGML_ABORT("Failed to get tensor %s", name);
         }
         if (!(inp->flags & GGML_TENSOR_FLAG_INPUT)) {
@@ -4640,6 +4820,9 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
 
     auto set_input_f32 = [&get_inp_tensor](const char * name, const std::vector<float> & values) {
         ggml_tensor * cur = get_inp_tensor(name);
+#ifdef GGML_USE_ADLA
+        if (!cur) return;
+#endif
         GGML_ASSERT(cur->type == GGML_TYPE_F32);
         GGML_ASSERT(ggml_nelements(cur) == (int64_t)values.size());
         ggml_backend_tensor_set(cur, values.data(), 0, ggml_nbytes(cur));
@@ -4648,6 +4831,9 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     // mask from build_inp_attn_mask(), f16 if flash attn is enabled
     auto set_input_attn_mask = [&get_inp_tensor](const std::vector<float> & values, int idx = 0) {
         ggml_tensor * cur = get_inp_tensor(get_attn_mask_name(idx).c_str());
+#ifdef GGML_USE_ADLA
+        if (!cur) return;
+#endif
         GGML_ASSERT(ggml_nelements(cur) == (int64_t)values.size());
         if (cur->type == GGML_TYPE_F16) {
             std::vector<ggml_fp16_t> values_f16(values.size());
@@ -4661,6 +4847,9 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
 
     auto set_input_i32 = [&get_inp_tensor](const char * name, std::vector<int32_t> & values) {
         ggml_tensor * cur = get_inp_tensor(name);
+#ifdef GGML_USE_ADLA
+        if (!cur) return;
+#endif
         GGML_ASSERT(cur->type == GGML_TYPE_I32);
         GGML_ASSERT(ggml_nelements(cur) == (int64_t)values.size());
         ggml_backend_tensor_set(cur, values.data(), 0, ggml_nbytes(cur));
@@ -5957,7 +6146,11 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
         const int n_tokens_out = embeddings->ne[1];
         const int expected_n_tokens_out = clip_n_output_tokens(ctx, &imgs.entries[0]);
+#ifdef GGML_USE_ADLA
+        if (!clip_adla_vision_input && n_tokens_out != expected_n_tokens_out) {
+#else
         if (n_tokens_out != expected_n_tokens_out) {
+#endif
             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
             GGML_ABORT("Invalid number of output tokens");
         }
@@ -5969,7 +6162,14 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         // if output is empty, skip the copy
         auto & out_batch_embd = *params->out_embd;
         if (!out_batch_embd.empty()) {
+#ifdef GGML_USE_ADLA
+            if (clip_adla_vision_input) {
+                // The input-only pass pre-sizes the buffer from the graph shape.
+                GGML_ASSERT(out_batch_embd.size() == (size_t) ggml_nelements(embeddings));
+            } else if (out_batch_embd.size() != (size_t)ggml_nelements(embeddings)) {
+#else
             if (out_batch_embd.size() != (size_t)ggml_nelements(embeddings)) {
+#endif
                 LOG_ERR("%s: output buffer has %zu elements but expected %zu\n", __func__, out_batch_embd.size(), (size_t)ggml_nelements(embeddings));
                 GGML_ABORT("Output buffer size mismatch");
             }
@@ -6050,7 +6250,13 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     // Debug: dump final embeddings if MTMD_DEBUG_EMBEDDINGS is set
     //
 
+    // The ADLA vision branch calls clip_encode again in input-only mode to obtain
+    // the patch embedding. That inner pass must not overwrite the export.
+#ifdef GGML_USE_ADLA
+    if (ctx->debug_output_embeddings && embeddings != nullptr && !clip_adla_vision_input) {
+#else
     if (ctx->debug_output_embeddings && embeddings != nullptr) {
+#endif
         const int64_t n_embd = embeddings->ne[0];
         const int64_t n_tokens = embeddings->ne[1];
         std::vector<float> emb_data(ggml_nelements(embeddings));

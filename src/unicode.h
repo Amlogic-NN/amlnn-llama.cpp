@@ -89,6 +89,39 @@ struct unicode_cpt_flags {
     }
 };
 
+#ifdef GGML_USE_ADLA
+// Same story as unicode-data.h: libcompiler_adla.so ships identical
+// unicode_* symbols; keep ours hidden so the loader never merges them.
+#ifndef LLAMA_UNICODE_HIDDEN
+#if defined(__GNUC__) || defined(__clang__)
+#define LLAMA_UNICODE_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define LLAMA_UNICODE_HIDDEN
+#endif
+#endif
+
+LLAMA_UNICODE_HIDDEN size_t unicode_len_utf8(char src);
+
+LLAMA_UNICODE_HIDDEN std::string unicode_cpt_to_utf8  (uint32_t cpt);
+LLAMA_UNICODE_HIDDEN uint32_t    unicode_cpt_from_utf8(const std::string & utf8, size_t & offset);
+
+LLAMA_UNICODE_HIDDEN std::vector<uint32_t> unicode_cpts_from_utf8(const std::string & utf8);
+
+LLAMA_UNICODE_HIDDEN std::vector<uint32_t> unicode_cpts_normalize_nfd(const std::vector<uint32_t> & cpts);
+LLAMA_UNICODE_HIDDEN std::vector<uint32_t> unicode_cpts_normalize_nfc(const std::vector<uint32_t> & cpts);
+
+LLAMA_UNICODE_HIDDEN unicode_cpt_flags unicode_cpt_flags_from_cpt (uint32_t cpt);
+LLAMA_UNICODE_HIDDEN unicode_cpt_flags unicode_cpt_flags_from_utf8(const std::string & utf8);
+
+LLAMA_UNICODE_HIDDEN std::string unicode_byte_to_utf8(uint8_t byte);
+LLAMA_UNICODE_HIDDEN uint8_t     unicode_utf8_to_byte(const std::string & utf8);
+
+LLAMA_UNICODE_HIDDEN uint32_t unicode_tolower(uint32_t cpt);
+
+LLAMA_UNICODE_HIDDEN bool unicode_cpt_is_han(uint32_t cpt);
+
+LLAMA_UNICODE_HIDDEN std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode = true);
+#else
 size_t unicode_len_utf8(char src);
 
 std::string unicode_cpt_to_utf8  (uint32_t cpt);
@@ -110,3 +143,4 @@ uint32_t unicode_tolower(uint32_t cpt);
 bool unicode_cpt_is_han(uint32_t cpt);
 
 std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode = true);
+#endif

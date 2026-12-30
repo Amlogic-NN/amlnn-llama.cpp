@@ -69,6 +69,10 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
 
+#ifdef GGML_USE_ADLA
+    std::string model_path; // main GGUF path, used by host compile helpers
+#endif
+
     int n_kv      = 0;
     int n_tensors = 0;
     int n_created = 0;

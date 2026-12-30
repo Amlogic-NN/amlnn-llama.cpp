@@ -1340,6 +1340,64 @@ void llama_model_base::load_stats(llama_model_loader & ml) {
     pimpl->n_bytes = ml.n_bytes;
 }
 
+#ifdef GGML_USE_ADLA
+// The ADLA backend names its compiled artifacts after the model. Push the model
+// identity (general.name plus the quantisation) through the backend registry so
+// two GGUFs cannot share a cached encoder binary. An explicit
+// GGML_ADLA_MODEL_NAME wins, and a backend that does not expose the hook is a
+// no-op.
+static void adla_publish_model_name(const std::string & model_name, const char * ftype_name) {
+    if (const char * env = getenv("GGML_ADLA_MODEL_NAME"); env && env[0]) {
+        return;
+    }
+    std::string n = model_name.empty() ? std::string("llama") : model_name;
+    for (auto & c : n) {
+        const unsigned char u = (unsigned char) c;
+        if (!isalnum(u) && c != '.') c = '_';
+    }
+    if (ftype_name && ftype_name[0]) {
+        n += "_";
+        for (const char * q = ftype_name; *q; ++q) {
+            const char c = *q;
+            if (c == ' ') continue;
+            n += (char) tolower((unsigned char) c);
+        }
+    }
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+        if (!reg) continue;
+        auto fn = (void (*)(const char *)) ggml_backend_reg_get_proc_address(reg, "adla_set_model_name");
+        if (fn) fn(n.c_str());
+    }
+}
+
+// The architecture string (general.architecture) tells the ADLA backend which
+// model descriptor handles this file. Published the same way as the name.
+static void adla_publish_model_arch(const char * arch) {
+    if (!arch || !arch[0]) return;
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+        if (!reg) continue;
+        auto fn = (void (*)(const char *)) ggml_backend_reg_get_proc_address(reg, "adla_set_model_arch");
+        if (fn) fn(arch);
+    }
+}
+
+// Host compile helpers generate the plan next to the artifacts after the
+// backend finishes compiling; they need the GGUF path. Published only when a
+// backend exposes the hook.
+static void adla_publish_model_path(const std::string & path) {
+    if (path.empty()) return;
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+        if (!reg) continue;
+        auto fn = (void (*)(const char *)) ggml_backend_reg_get_proc_address(reg, "adla_set_model_path");
+        if (fn) fn(path.c_str());
+    }
+}
+
+#endif
+
 void llama_model_base::load_hparams(llama_model_loader & ml) {
     const gguf_context * ctx = ml.metadata;
 
@@ -1358,6 +1416,16 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // get general kv
     ml.get_key(LLM_KV_GENERAL_NAME, name, false);
+#ifdef GGML_USE_ADLA
+    adla_publish_model_name(name, llama_ftype_name(ml.ftype));
+    adla_publish_model_path(ml.model_path);
+    {
+        std::string arch_name;
+        if (ml.get_key(LLM_KV_GENERAL_ARCHITECTURE, arch_name, false)) {
+            adla_publish_model_arch(arch_name.c_str());
+        }
+    }
+#endif
 
     // everything past this point is not vocab-related
     // for CLIP models, we only need to load tensors, no hparams
@@ -1873,7 +1941,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 
+#ifdef GGML_USE_ADLA
+    // A device that reads the weights in place may want them untouched: without
+    // the prefault the mapping only holds the pages that were actually read.
+    // `devices` is empty for the single-device case, so ask the registry.
+    bool prefetch_mappings = true;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(ggml_backend_dev_get(i), &props);
+        if (props.caps.mmap_no_prefetch) {
+            prefetch_mappings = false;
+            break;
+        }
+    }
+    ml.init_mappings(prefetch_mappings, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+#else
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+#endif
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers

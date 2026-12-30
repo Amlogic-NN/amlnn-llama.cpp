@@ -1,4 +1,7 @@
 #include "models.h"
+#ifdef GGML_USE_ADLA
+#include "adla_vision.h"
+#endif
 
 ggml_cgraph * clip_graph_minicpmv::build() {
     GGML_ASSERT(model.class_embedding == nullptr);
@@ -165,6 +168,14 @@ ggml_cgraph * clip_graph_minicpmv4_6::build() {
     ggml_tensor * inp = build_inp();
     inp = ggml_add(ctx0, inp, learned_pos_embd);
     cb(inp, "pos_embed", -1);
+
+#ifdef GGML_USE_ADLA
+    // MiniCPM-V 4.7 NPU tower: the CPU graph only supplies the post patch+PE input.
+    if (clip_adla_vision_input) {
+        ggml_build_forward_expand(gf, inp);
+        return gf;
+    }
+#endif
 
     ggml_tensor * inpL = inp;
     if (model.pre_ln_w) {

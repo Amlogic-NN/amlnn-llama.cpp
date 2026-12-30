@@ -1,4 +1,7 @@
 #include "models.h"
+#ifdef GGML_USE_ADLA
+#include "adla_vision.h"
+#endif
 
 ggml_cgraph * clip_graph_qwen3vl::build() {
     GGML_ASSERT(model.patch_bias != nullptr);
@@ -50,6 +53,14 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
         n_embd, n_patches_x * n_patches_y, batch_size);
     inp = ggml_add(ctx0, inp, learned_pos_embd);
     cb(inp, "inp_pos_emb", -1);
+
+#ifdef GGML_USE_ADLA
+    // ADLA NPU tower: the CPU graph only supplies the post patch+PE input.
+    if (clip_adla_vision_input) {
+        ggml_build_forward_expand(gf, inp);
+        return gf;
+    }
+#endif
 
     ggml_tensor * inpL = inp;
 

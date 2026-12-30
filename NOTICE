@@ -1,0 +1,16 @@
+ggml-adla
+
+This repository contains software from:
+
+- llama.cpp / ggml, licensed under the MIT License.
+  Copyright (c) 2023-2026 The ggml authors.
+
+- FlatBuffers, licensed under the Apache License, Version 2.0.
+  Copyright Google Inc. and the FlatBuffers authors.
+  See licenses/LICENSE-flatbuffers.
+
+- Additional third-party components bundled under vendor/ and licenses/.
+  See the respective files for their license terms.
+
+ADLA backend and runtime modifications:
+  Copyright (c) 2026 Amlogic, Inc.

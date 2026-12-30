@@ -76,6 +76,10 @@ add_library(mtmd
             models/parakeet.cpp
             )
 
+if (GGML_ADLA)
+    target_sources(mtmd PRIVATE adla_vision.cpp adla_vision.h)
+endif()
+
 set_target_properties(mtmd PROPERTIES
     VERSION ${LLAMA_VERSION_BASE}
     SOVERSION ${LLAMA_VERSION_MAJOR}

@@ -153,3 +153,11 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# ADLA release
+adla_output
+*.adla
+!ggml/src/ggml-adla/prebuilt/
+!ggml/src/ggml-adla/prebuilt/**/*.a
+!ggml/src/ggml-adla/prebuilt/**/*.so
+!ggml/src/ggml-adla/prebuilt/**/*.so.*

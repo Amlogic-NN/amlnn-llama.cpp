@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Amlogic, Inc.
+
+// Compile time configuration of the CPU attention core compute node.
+//
+// Attention is split in two halves:
+//   - the hyper-parameters of the operation (heads, head dim, scale, dtypes and
+//     the KV window bound) are a property of the model at compile time; they live
+//     in this table, are baked into the plan and are parsed once by Init(),
+//   - the geometry of one run (token counts, actual KV window, sliding window
+//     offset, mask) arrives through the ports and RunExtents and may change on
+//     every call.
+// QueryBatch reports -1 (dynamic), so one node serves the decode call (Q=1) and
+// every prefill call.
+//
+// Layout contract, ggml order: ne[0] varies fastest. The tensors are contiguous
+// and the node derives every stride from the shape; a different layout would
+// need a stride carrying tensor, which ITensor does not have:
+//
+//   q    [d_head, n_q, n_head]        head_dim fastest, then the token, then the
+//                                     head: q_head_stride = n_q*d_head,
+//                                     token_stride = d_head elements
+//   k,v  [d_head, n_kv, n_head_kv]    head_dim fastest, then the KV row (token),
+//                                     then the kv head: row_stride = d_head
+//                                     elements, head_stride = n_kv*d_head
+//   mask [n_kv, n_q] f32              the KV index is fastest; row r holds the
+//                                     additive mask of query token r. ne[1] == 1
+//                                     broadcasts one row to every query.
+//   out  [n_head*d_head, n_q] f32     one row per query token; inside a row the
+//                                     heads are major and the head_dim minor
+//
+// The engine argument is models/engine.cpp: the attention hook passes
+// q_head_stride = q_src->nb[2], q_row_stride = q_src->nb[1], d_head =
+// q_src->ne[0], n_q = q_src->ne[1], n_head = kq->ne[2]; the kernel indexes q as
+// qsrc + h*q_head_stride and K as kbase + hk*kv_head_stride + j*kv_row_stride
+// (graph/runtime/kernel_neon_attn.c). A contiguous ggml tensor with those shapes
+// has exactly those strides, so no reshuffle happens in this node.
+//
+// The KV window / sliding window is NOT in this table: it is carried by the mask
+// row (the unmasked prefix [0, n_kv_valid) is 0, the masked suffix is -inf) and
+// by the row offset of the run's extents. See the node header for the scan rule.
+namespace ggml_adla.node.attn;
+
+table AttnCoreCfg {
+  // Query heads. Also ne[2] of q and the head count the core reports.
+  n_head:int = 0;
+  // KV heads (grouped query attention), must divide n_head. 0 means "derive
+  // from the k/v tensors at run time": the head axis of the k/v port is then
+  // only known once the tensors are bound.
+  n_head_kv:int = 0;
+  // Head dim: ne[0] of q/k/v. The NEON core handles up to 1024.
+  d_head:int = 0;
+  // Softmax scale, i.e. ggml_soft_max_ext op_params[0] (1/sqrt(d_head) for the
+  // models that use it). Applied to the Q*K dot product before the mask.
+  scale:float = 0.0;
+
+  // Dtypes the core runs with, and therefore the dtypes of the ports: the q
+  // port is F16 when q_f16, F32 otherwise, and the node refuses a bound tensor
+  // of any other element type instead of converting.
+  // kv_f16 must be true: the NEON core reads the KV window as f16 only, there
+  // is no f32 KV path.
+  // out_f32 must be true: the core writes f32 rows (the f16 destination of the
+  // decode form is an internal scratch of this node), and the f32 out port is
+  // what the engine's consumer expects.
+  q_f16:bool = false;
+  kv_f16:bool = true;
+  out_f32:bool = true;
+
+  // Upper bound of the KV window: the row count (ne[1]) the run time k/v
+  // tensors may have. The reference shapes of the port table use it; a run with
+  // more rows is refused. 0 means "from the tensor": the reference shape uses
+  // the context length placeholder and every bound row count is accepted.
+  max_n_kv:int = 0;
+
+  // Layout of the k/v ports:
+  //   0 = [d_head, n_kv, n_head_kv] contiguous: head_dim fastest, then the KV
+  //       row (token), then the kv head (the layout of every engine hook)
+  //   1 = token major KV cache rows [n_embd_k_gqa, n_kv]: row j holds kv head hk
+  //       at hk * d_head + d, so a row is n_embd_k_gqa f16 values and the stride
+  //       between rows is kv_row_bytes (or n_embd_k_gqa * 2 when 0). This is the
+  //       ggml KV cache tensor layout, read without a copy.
+  kv_layout:int = 0;
+  // Byte stride of one cache row for kv_layout 1. 0 = derive from the bound
+  // tensor shape, i.e. n_embd_k_gqa * 2 bytes.
+  kv_row_bytes:int = 0;
+  // Deprecated: the KV window now comes from each mask row (first/last visible
+  // cache row). Kept so older plans still parse; the node ignores it.
+  kv_pos:bool = false;
+  // Layout of the q port:
+  //   0 = [d_head, n_q, n_head]: head_dim fastest, then the query token, then
+  //       the head (the layout of the engine's attention hook)
+  //   1 = [d_head, n_head, n_q]: token major, the layout the rope node produces.
+  //       The core reads it through its stride parameters, no transpose.
+  q_layout:int = 0;
+
+  // Prefill work share assigned to the big cores (A78 on the board). The
+  // persistent worker pool splits prefill tasks between the big and little
+  // groups with this ratio. Q=1 decode always uses the big cores only.
+  // Range 0..1; 0.55 is the measured Qwen3 default.
+  big_share:float = 0.55;
+}
+
+root_type AttnCoreCfg;

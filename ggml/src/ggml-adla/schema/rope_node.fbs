@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Amlogic, Inc.
+
+// Compile time configuration of the CPU RoPE compute node.
+//
+// Everything in this table is a constant of the plan (a hyper-parameter of the
+// model's rotation). The node parses it once in Init(), builds its adla_rope_plan
+// from it and never reads the cfg again: what changes per run are the token
+// positions, and those arrive through the node's "pos" port, not through here.
+//
+// Layout of the x port and of the plain-mode y port, in ggml order (row 0
+// varies fastest):
+//
+//   token major (out_layout 0): shape = [head_dim, heads, n_tokens]
+//   head major  (out_layout 1): shape = [head_dim, n_tokens, heads]
+//
+// Token major: token t starts at t * head_dim * heads and head h of it at
+// h * head_dim from there. This is the AdlaNode q_normed / k_normed layout and
+// the layout the rope kernel reads.
+// Head major: head h starts at h * n_tokens * head_dim and token t of it at
+// t * head_dim from there. This is the NPU FlashAttention Q buffer layout
+// [1, H=n_head, W=n_tokens, C=head_dim]; RoPE writes it directly so no
+// transpose is needed on the way to the Q buffer. The source x is still token
+// major.
+// write_cache always stores token-major cache rows and ignores out_layout.
+//
+// The "pos" port is I32. For NORMAL and NEOX it holds n_tokens positions. For
+// IMROPE and VISION it holds the four mrope position planes back to back:
+// plane p starts at p * n_tokens (plane stride n_tokens), so the port holds
+// 4 * n_tokens int32 values (the engine checks pos->ne[0] >= 4 * n_tokens).
+namespace ggml_adla.node.rope;
+
+table RopeCfg {
+  // GGML_ROPE_TYPE_*: 0 NORMAL (adjacent pairs 2i, 2i+1), 2 NEOX (two halves
+  // i, i + n_dims/2), 40 IMROPE (interleaved mrope, NEOX pairs). The kernel also
+  // takes 24 VISION (mrope sections over the whole head, NEOX pairs).
+  mode:int = 0;
+  // Rotated dims, <= head_dim; 0 means rotate the whole head_dim. The elements
+  // n_dims .. head_dim - 1 of a head are copied from the source unchanged.
+  n_dims:int = 0;
+  // Context length the frequencies were trained on; read by the yaRN correction
+  // ramp only (ext_factor != 0).
+  n_ctx_orig:int = 0;
+
+  freq_base:float = 10000.0;
+  freq_scale:float = 1.0;
+  ext_factor:float = 0.0;
+  attn_factor:float = 1.0;
+  beta_fast:float = 32.0;
+  beta_slow:float = 1.0;
+
+  // IMROPE/VISION: the four mrope section sizes (t, h, w, e). Empty for NORMAL
+  // and NEOX, which have no mrope sectors.
+  sections:[int];
+
+  // Geometry of one token, so the node can size its ports during Init (the
+  // token count is not here: it is a run time value).
+  heads:int = 0;
+  head_dim:int = 0;
+
+  // Element type the kernel runs with. The dtype of the x port follows f16_in,
+  // the dtype of the y port follows f16_out; the node refuses a bound tensor of
+  // any other type instead of converting.
+  f16_in:bool = false;
+  f16_out:bool = false;
+
+  // KV cache write mode: rotate the tokens and store the f16 rows into a KV
+  // cache instead of writing y. This is the same fused path the engine uses for
+  // its SET_ROWS fusion (adla_rope_to_f16_rows). The cache stays token major:
+  // token t of the run lands at cache + rows[t] * cache_row_stride, and one row
+  // is head_dim * heads f16 values, head major (head h at h * head_dim). The
+  // cache region and rows arrive as Aux / AuxRows bindings, not as ports.
+  write_cache:bool = false;
+  // Byte stride of one cache row for write_cache. 0 = packed rows, i.e.
+  // head_dim * heads * 2 bytes.
+  cache_row_stride:int = 0;
+
+  // Plain-mode y layout: 0 = token major [head_dim, heads, n_tokens] (the x
+  // layout), 1 = head major [head_dim, n_tokens, heads] (the NPU FA Q buffer
+  // layout). write_cache ignores this and always writes token-major cache rows.
+  out_layout:int = 0;
+
+  // Proportional rope (gemma4 global layers): per-pair frequency divisor
+  // (rope_freqs.weight), length >= ceil(n_dims/2). Empty means every pair uses
+  // 1.0. Copied into the plan and included in the sincos cache key.
+  // Must stay the last field: existing plan files use the old vtable slots.
+  freq_factors:[float];
+}
+
+root_type RopeCfg;

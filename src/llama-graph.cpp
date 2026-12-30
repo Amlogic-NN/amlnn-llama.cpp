@@ -3012,6 +3012,9 @@ llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() con
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         inp->self_kq_mask_swa = ggml_new_tensor_4d(ctx0, type_mask, n_kv, n_tokens, 1, 1);
         ggml_set_input(inp->self_kq_mask_swa);
+#ifdef GGML_USE_ADLA
+        cb(inp->self_kq_mask_swa, "self_kq_mask_swa", -1);
+#endif
 
         inp->self_kq_mask_swa_cnv = inp->self_kq_mask_swa;
     } else {

@@ -158,6 +158,10 @@ extern "C" {
         bool events;
         // mmap is supported for loading
         bool mmap_support;
+#ifdef GGML_USE_ADLA
+        // do not prefault mmap ranges: weights are read on demand (or not at all)
+        bool mmap_no_prefetch;
+#endif
     };
 
     // all the device properties

@@ -613,6 +613,12 @@ ggml_add_backend(OpenCL)
 ggml_add_backend(Hexagon)
 ggml_add_backend(ZenDNN)
 ggml_add_backend(OPENVINO)
+ggml_add_backend(ADLA)
+
+if (GGML_ADLA)
+    target_compile_definitions(ggml-base PUBLIC GGML_USE_ADLA)
+    target_compile_definitions(ggml PUBLIC GGML_USE_ADLA)
+endif()
 
 foreach (target ggml-base ggml)
     target_include_directories(${target} PUBLIC    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include> $<INSTALL_INTERFACE:include>)

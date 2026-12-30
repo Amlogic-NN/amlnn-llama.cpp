@@ -220,6 +220,32 @@ llama_kv_cache::llama_kv_cache(
             dev_name = ggml_backend_dev_name(dev);
         }
 
+#ifdef GGML_USE_ADLA
+        // An ACCEL backend can ask to host the cache itself (ADLA: dma-buf, so
+        // the NPU sees the K/V rows directly). Only consulted when the cache
+        // would otherwise land on the CPU.
+        if (offload && buft == ggml_backend_cpu_buffer_type()) {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                    continue;
+                }
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                auto * kv_buft_fn = reg ? (ggml_backend_buffer_type_t (*)(void))
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_adla_kv_buft") : nullptr;
+                if (!kv_buft_fn) {
+                    continue;
+                }
+                ggml_backend_buffer_type_t kv_buft = kv_buft_fn();
+                if (kv_buft) {
+                    buft     = kv_buft;
+                    dev_name = ggml_backend_dev_name(dev);
+                }
+                break;
+            }
+        }
+#endif
+
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
         ggml_context * ctx = ctx_for_buft(buft);

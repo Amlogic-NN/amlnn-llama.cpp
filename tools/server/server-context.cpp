@@ -3695,7 +3695,29 @@ private:
                                 return;
                             }
 
+#ifdef GGML_USE_ADLA
+                            // A backend that cannot rewind its recurrent state to a
+                            // reused prefix must see a full prefill: the GDN runner
+                            // keeps one state per group, so a shorter prefix would be
+                            // paired with the state of a longer one.
+                            static const bool full_prefill_only = [] {
+                                for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+                                    ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+                                    if (!reg) continue;
+                                    auto fn = (uint32_t (*)(void)) ggml_backend_reg_get_proc_address(
+                                        reg, "ggml_backend_adla_requires_full_prefill");
+                                    if (fn && fn()) return true;
+                                }
+                                return false;
+                            }();
+                            const bool reuse_prefix = slot.task->params.cache_prompt &&
+                                !slot.task->is_stateless() &&
+                                !(full_prefill_only && llama_model_is_hybrid(llama_get_model(ctx_tgt)));
+
+                            if (reuse_prefix) {
+#else
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+#endif
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -3777,6 +3799,20 @@ private:
                             } else {
                                 // if we don't cache the prompt, we have to remove all previous tokens
                                 n_past = 0;
+#ifdef GGML_USE_ADLA
+                                // A hybrid (gated-delta-net) memory cannot be reused partially:
+                                // llama_memory_seq_rm frees the cells but keeps their content,
+                                // and a backend that keeps the recurrent state in its own
+                                // buffers (ggml-adla) then starts the new sequence from the
+                                // previous one's state. Clear the memory instead, which is
+                                // what "no prompt cache" means for this kind of model.
+                                if (llama_model_is_hybrid(llama_get_model(slot.mem.ctx_tgt))) {
+                                    llama_memory_clear(llama_get_memory(slot.mem.ctx_tgt), true);
+                                    if (slot.mem.ctx_dft) {
+                                        llama_memory_clear(llama_get_memory(slot.mem.ctx_dft), true);
+                                    }
+                                }
+#endif
                             }
 
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
@@ -3793,6 +3829,18 @@ private:
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+#ifdef GGML_USE_ADLA
+                                // A hybrid (gated-delta-net) memory can be wiped between requests
+                                // (the NPU path clears it for "no prompt cache"; a full seq_rm on
+                                // the recurrent half frees the cells as well). The token history in
+                                // slot.prompt stays, so the common-prefix count above can outlive the
+                                // state it refers to. Treat an empty memory as "nothing cached"
+                                // instead of aborting - the prefill then simply starts at 0.
+                                if (pos_min == -1 && llama_model_is_hybrid(llama_get_model(ctx_tgt))) {
+                                    SLT_WRN(slot, "n_past = %d but the hybrid memory is empty (pos_min = -1): starting from 0\n", n_past);
+                                    n_past = 0;
+                                }
+#endif
                                 if (pos_min == -1) {
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
                                     GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");

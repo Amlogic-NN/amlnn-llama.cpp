@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Amlogic, Inc.
+
+// Configuration of the NEON LayoutNode.
+//
+// The node only moves bytes: copy, element type conversion and an optional 2-D
+// transpose. It never computes. The input and output tensors carry the actual
+// shapes and element types; this table only decides whether the 2-D source is
+// transposed.
+namespace ggml_adla.node.layout;
+
+table LayoutCfg {
+  // false: dst has the same shape as src, elementwise copy/convert.
+  // true : src is [cols, rows] and dst is [rows, cols]; dst[r, c] = src[c, r].
+  transpose:bool = false;
+}
+
+root_type LayoutCfg;
