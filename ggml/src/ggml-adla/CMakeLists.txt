@@ -7,9 +7,10 @@
 # libnnsdk.so is loaded with dlopen only on the target board.
 #
 # Code that depends on unstable NNSDK/custom-op APIs is shipped as the prebuilt
-# board runtime archive prebuilt/aarch64/libggml-adla-internal.a. On the host
-# those runtime symbols are exported by prebuilt/x86_64/libggml-adla-models.so,
-# which also provides the offline compiler and plan builder.
+# board runtime archive (prebuilt/aarch64 for Linux AArch64 and prebuilt/android64
+# for Android arm64). On the host those runtime symbols are exported by
+# prebuilt/x86_64/libggml-adla-models.so, which also provides the offline
+# compiler and plan builder.
 #
 # Layout: include/ (shared headers), schema/ (FlatBuffers), graph/ (runtime),
 # prebuilt/ (release binaries). The glue below owns only the ggml backend/device/
@@ -28,7 +29,11 @@ if(NOT GGML_ADLA_NNSDK_INCLUDE_DIR)
     message(FATAL_ERROR "ADLA: nnsdk2.h not found. Install the NNSDK release or set GGML_ADLA_NNSDK_INCLUDE_DIR.")
 endif()
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set(_adla_is_board ON)
+    set(_adla_prebuilt_arch android64)
+    set(GGML_ADLA_MODELS_PREBUILT "" CACHE FILEPATH "Host-only prebuilt libggml-adla-models.so (not used on Android)")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     set(_adla_is_board ON)
     set(_adla_prebuilt_arch aarch64)
     set(GGML_ADLA_MODELS_PREBUILT "" CACHE FILEPATH "Host-only prebuilt libggml-adla-models.so (not used on the board)")
@@ -37,8 +42,8 @@ else()
     set(_adla_prebuilt_arch x86_64)
     set(GGML_ADLA_MODELS_PREBUILT "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/x86_64/libggml-adla-models.so" CACHE FILEPATH "Host-only prebuilt libggml-adla-models.so (or its directory)")
 endif()
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND GGML_ADLA_MODELS_PREBUILT)
-    message(FATAL_ERROR "ADLA: the board runtime must not link the compiler/models library")
+if(_adla_is_board AND GGML_ADLA_MODELS_PREBUILT)
+    message(FATAL_ERROR "ADLA: the board/Android runtime must not link the compiler/models library")
 endif()
 set(GGML_ADLA_WITH_MODELS OFF)
 if(GGML_ADLA_MODELS_PREBUILT)
@@ -47,7 +52,7 @@ endif()
 
 if(_adla_is_board)
     set(GGML_ADLA_INTERNAL_ARCHIVE
-        "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/aarch64/libggml-adla-internal.a"
+        "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/${_adla_prebuilt_arch}/libggml-adla-internal.a"
         CACHE FILEPATH "Prebuilt board archive with the NNSDK-dependent runtime code")
     if(NOT EXISTS "${GGML_ADLA_INTERNAL_ARCHIVE}")
         message(FATAL_ERROR "ADLA: prebuilt internal archive not found: ${GGML_ADLA_INTERNAL_ARCHIVE}")

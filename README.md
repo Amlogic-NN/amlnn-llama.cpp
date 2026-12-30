@@ -1,4 +1,4 @@
-**EN** | [CN](docs/backend/ADLA_zh.md)
+**EN** | [CN](docs/backend/ADLA_zh.md) | [Build and backend guide](docs/backend/ADLA.md)
 # llama.cpp for the ADLA NPU
 
 This is llama.cpp on the Amlogic ADLA NPU. 
@@ -8,53 +8,72 @@ deployment simple.**
 
 ```mermaid
 flowchart LR
-    A["GGUF model"] --> B["llama.cpp<br/>ADLA Backend"]
-    B --> C["Amlogic NPU<br/>on-device acceleration"]
-    B --> D["Automatic compile and cache<br/>compile once, reuse many times"]
+    subgraph HOST["x86 host: compile once"]
+        A["GGUF model / mmproj<br/>Q4_0 / Q4_1 / Q8_0 / Q4_K (to Q4_1)"] --> B["llama.cpp<br/>ADLA backend"]
+        B --> C["ADLA Compiler3<br/>+ plan builder"]
+        C --> D["Artifact cache<br/>.adla + .plan"]
+    end
+    subgraph BOARD["Aarch64 board: run"]
+        D --> E["llama.cpp<br/>ADLA backend"]
+        E --> F["ADLA Runtime<br/>NNSDK"]
+        F --> G["Amlogic NPU"]
+    end
     classDef model fill:#eff6ff,stroke:#8bb9ec,color:#143a63,stroke-width:1px
     classDef core fill:#1769b2,stroke:#1769b2,color:#ffffff,stroke-width:1px
     classDef output fill:#f4f9ff,stroke:#8bb9ec,color:#143a63,stroke-width:1px
     class A model
-    class B core
-    class C,D output
+    class B,E core
+    class C,D,F,G output
 ```
 
 - **Native to llama.cpp**: connects through the ADLA Backend, so the familiar
   GGUF models and toolchain keep working.
 - **Uses the on-device NPU**: supported model computation is offloaded to the
-  Amlogic ADLA NPU, serving on-device LLM and embedding workloads.
-- **Deployment works out of the box**: the first inference compiles and caches
-  the model, later runs reuse the cache; artifacts can also be generated on an
-  x86 host and copied to the board.
+  Amlogic ADLA NPU, serving on-device LLM, embedding and vision workloads.
+- **Simple deployment**: compile the model graph once on an x86 host, copy the
+  generated `.adla` / `.plan` cache to the board, and reuse it; the board
+  package is runtime-only and executes the cached artifacts directly.
 - **Flexible integration**: command line and service mode, covering chat, text
-  generation and embeddings.
+  generation, embeddings and vision (mmproj).
 
 ### Architecture
 
 ```mermaid
 flowchart LR
-    A["llama-cli</br> llama-server</br>llama-embedding"] --> B["llama.cpp / GGML"]
-    M["GGUF model"] --> B
-    B --> C["ADLA Backend"]
-    C --> D["first run:</br>compile the model graph"]
-    D --> E["ADLA model cache<br/>.adla files"]
-    E --> F["ADLA Runtime"]
-    C --> F
-    F --> G["Amlogic NPU"]
+    subgraph HOST["x86 host: compile"]
+        M["GGUF model / mmproj"] --> H["llama.cpp / GGML"]
+        H --> HB["ADLA Backend<br/>host build"]
+        HB --> HM["libggml-adla-models.so<br/>+ libcompiler_adla.so"]
+        HM --> ART["Artifact cache<br/>.adla + .plan<br/>GGML_ADLA_OUTPUT_DIR"]
+    end
+    subgraph BOARD["Aarch64 board: runtime"]
+        A["llama-cli / llama-server<br/>llama-embedding / llama-mtmd-cli"] --> B["llama.cpp / GGML"]
+        ART --> B
+        B --> C["ADLA Backend<br/>glue + graph runtime"]
+        C --> R["ADLA Runtime<br/>prebuilt libggml-adla-internal.a"]
+        R --> N["NNSDK<br/>libnnsdk.so"]
+        N --> P["Amlogic NPU"]
+        C --> CPU["CPU fallback"]
+        C --> VK["Embedded Vulkan<br/>attention sink (optional)"]
+    end
     classDef model fill:#eff6ff,stroke:#8bb9ec,color:#143a63,stroke-width:1px
     classDef core fill:#1769b2,stroke:#1769b2,color:#ffffff,stroke-width:1px
     classDef output fill:#f4f9ff,stroke:#8bb9ec,color:#143a63,stroke-width:1px
-    class A,M,B model
-    class C,F,G core
-    class D,E output
+    class A,M model
+    class H,HB,B,C,R,N,P core
+    class HM,ART,CPU,VK output
 ```
+
+The x86 host build holds the compiler and plan builder. The Aarch64 board build
+is runtime-only: it loads the pre-generated artifacts and never compiles a
+model on its own.
 
 ### Environment Requirement
 
 - Chip: A311Y3
-- NNSDK：v1.2.0 or higher
-- Model: GGUF with Q4_0/Q8_0 quantization
-- Disk space: 1-4GB free for each model compiling
+- NNSDK: v1.3.0
+- Model: GGUF with Q4_0 / Q4_1 / Q8_0 quantization; Q4_K is converted to Q4_1
+- Disk space: 1-4 GB free on the x86 host while compiling each model
 - OS: Armbian (Debian)
 
 ## 2. Usage
@@ -69,19 +88,22 @@ export LD_LIBRARY_PATH=$(pwd):$LD_LIBRARY_PATH
 export GGML_ADLA_OUTPUT_DIR=$PWD/adla_output
 
 # text generation
-./llama-cli -m /path/Qwen3-0.6B-Q8_0.gguf -ngl 99 -p "Hello" -n 64
+./llama-cli -m /path/Qwen3-0.6B-Q8_0.gguf -ngl 99 -ub 256 -p "Hello" -n 64
 
 # OpenAI-compatible server
-./llama-server -m /path/Qwen3-0.6B-Q8_0.gguf -ngl 99 --port 8080
+./llama-server -m /path/Qwen3-0.6B-Q8_0.gguf -ngl 99 -ub 256 --port 8080
 
 # embeddings
 ./llama-embedding -m /path/embeddinggemma-2-Q8_0.gguf -ngl 99 \
     -p "some text" -b 512 -c 512 --embd-normalize -1
 ```
 
-The first run of a model writes its artifacts into `GGML_ADLA_OUTPUT_DIR` (one
-to three minutes for a decoder model, longer for long-context embeddings); later
-runs reuse them.
+The board package is runtime-only. Generate the model artifacts on an x86 host
+in compile-only mode, copy the resulting directory to the board, and point
+`GGML_ADLA_OUTPUT_DIR` at it. The board loads the `.adla` files and `.plan`
+directly. See [Building and using the ADLA backend](docs/backend/ADLA.md) for
+source builds, artifact generation, environment variables and the artifact
+cache.
 
 ### 2.2 Entry points
 
@@ -91,59 +113,24 @@ runs reuse them.
 | `llama-server` | HTTP API (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`) |
 | `llama-embedding` | embedding vectors on stdout |
 | `llama-simple` | smallest example, useful to check an installation |
+| `llama-mtmd-cli` | multimodal (image + text) inference and vision-tower compilation |
 
 `-ngl 99` moves the model to the NPU. Do not add `-dev ADLA`: pinning the device
 list to the single accelerator removes the CPU fallback from the scheduler, and
 the ops the backend does not execute then read stale data (the output degrades
 into garbage tokens, and decode gets slower).
 
+Use the micro-batch size the plan was compiled for: Qwen2.5, Qwen3 and
+Qwen3-VL plans use `-ub 256`; MiniCPM-V 4.7 uses `-ub 64`. MiniCPM-V 4.7 image
+input expands to 202 tokens at 512x512, so pass `--image-max-tokens 48` (or
+compile a plan with a larger batch).
+
 Embedding models are detected automatically and take the whole-model encoder
-path, with no configuration needed. Setting `GGML_ADLA_ENCODER=0` turns that off
-and falls back to the generic per-op path: it still completes, but it is much
-slower and less accurate (cosine about 0.94 instead of 0.9996 against a CPU
-reference), so it is only useful for debugging.
-
-### 2.3 Environment variables
-
-| Variable | Meaning |
-|---|---|
-| `GGML_ADLA_OUTPUT_DIR` | artifact cache directory, default `./adla_output/` |
-| `GGML_ADLA_MODEL_NAME` | override the cache file prefix (default: `general.name` plus the quantization from the GGUF) |
-
-### 2.4 Artifact cache
-
-Artifacts are named `<model>_<quant>_<graph key>_....adla`, where `<model>` and
-`<quant>` come from the GGUF (`general.name`, `general.file_type`). Each model
-gets its own set:
-
-| Model | Files | Size |
-|---|---|---|
-| Qwen3-0.6B | 30 | 854 MB |
-| Qwen3.5-0.8B | 8 | 1.3 GB |
-| MiniCPM5-1B | 26 | 1.5 GB |
-| VLLM-D3-Lite | 8 | 1.3 GB |
-| EmbeddingGemma2 | 3 | 3.3 GB |
-
-Deleting the directory forces a rebuild; changing the quantization produces a
-different prefix, so old files never shadow the new ones.
-
-### 2.5 Generating artifacts ahead of time (x86 host)
-
-`scripts/adla-compile.sh` runs each model once on an x86 host, which produces the
-whole artifact set without an NPU. Copy the result to the board and point
-`GGML_ADLA_OUTPUT_DIR` at it.
-
-```sh
-# first edit models.txt: name|model path|mode|ctx   (mode is chat or embed)
-./scripts/adla-compile.sh -d x86 -o adla_output -m scripts/models.txt
-```
-
-The script prints one line per model: elapsed time, file count, size. Each model
-needs 1-4 GB of free disk while it runs.
+path, with no configuration needed.
 
 ## 3. Performance
 
-Measured on an a9 development board (15 GiB RAM), artifacts already generated,
+Measured on an a9 development board (16 GiB RAM), artifacts already generated,
 temperature 0.
 
 ### 3.1 Text generation
@@ -253,23 +240,36 @@ threshold (0.99 and above) rather than exact comparison.
 
 ## 5. Supported models
 
-| Model | Quant | Status | Notes |
-|---|---|---|---|
-| Qwen3-0.6B | Q8_0 | supported | |
-| Qwen3.5-0.8B | Q8_0 | supported | |
-| MiniCPM5-1B | Q8_0 | supported | |
-| VLLM-D3-Lite | Q8_0 | experimental | - |
-| EmbeddingGemma2 | Q8_0 | supported | context up to 4096 tokens |
+| Model | Status | Notes |
+|---|---|---|
+| Qwen2.5-0.5B-Instruct | supported | text generation |
+| Qwen3-0.6B | supported | |
+| Qwen3-1.7B | supported | |
+| Qwen3-4B | supported | |
+| Qwen3.5-0.8B | supported | |
+| Qwen3.5-2B | supported | |
+| Qwen3-VL-2B-Instruct | supported | NPU vision tower (mmproj) |
+| MiniCPM5-1B | supported | |
+| MiniCPM5-2B | supported | |
+| MiniCPM-V-4.7-1B | supported | NPU vision tower (mmproj) |
+| VLLM-D3-Lite | experimental | - |
+| EmbeddingGemma2 | supported | context up to 4096 tokens |
 
 ## 6. Limitations
 
-- Long-context embeddings need a 1.6 GB artifact the first time, which takes a
-  few minutes to generate.
 - The NPU path depends on the driver libraries from the board image; this
   package does not ship them.
+- Model artifacts are generated on the x86 host; the board runtime does not
+  compile them, and `libcompiler_adla.so` must not be loaded in a board runtime
+  process.
 - `VLLM-D3-Lite` is experimental: stable execution and correct output are not
   guaranteed.
-- Multimodal input (mmproj) is not supported on current version (run on CPU).
+- Multimodal input (mmproj) uses the NPU only for the Qwen3-VL-2B and
+  MiniCPM-V-4.7 vision towers when their tower artifacts are present; other
+  mmproj models fall back to the CPU tower. Tower artifacts must be generated
+  ahead of time by the host compile flow (for example `llama-mtmd-cli` with the
+  mmproj and `GGML_ADLA_COMPILE_ONLY=1`).
+
 
 # llama.cpp
 

@@ -620,8 +620,8 @@ bool runner::sync_cache(const attn_vk_block & block, layer_state & st) {
         }
     } else {
         const int64_t off = st.cells_uploaded;
-        ggml_backend_tensor_set(st.vk_k, block.k_leaf->data + off*krow, off*krow, M*krow);
-        ggml_backend_tensor_set(st.vk_v, block.v_leaf->data + off*vrow, off*vrow, M*vrow);
+        ggml_backend_tensor_set(st.vk_k, (const uint8_t *) block.k_leaf->data + off*krow, off*krow, M*krow);
+        ggml_backend_tensor_set(st.vk_v, (const uint8_t *) block.v_leaf->data + off*vrow, off*vrow, M*vrow);
     }
 
     st.cells_uploaded = 0;
