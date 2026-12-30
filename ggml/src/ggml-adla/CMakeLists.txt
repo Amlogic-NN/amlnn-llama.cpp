@@ -6,15 +6,16 @@
 # Public release build. Users provide the system NNSDK release (nnsdk2.h);
 # libnnsdk.so is loaded with dlopen only on the target board.
 #
-# Code that depends on unstable NNSDK/custom-op APIs is shipped as the prebuilt
-# board runtime archive (prebuilt/aarch64 for Linux AArch64 and prebuilt/android64
-# for Android arm64). On the host those runtime symbols are exported by
-# prebuilt/x86_64/libggml-adla-models.so, which also provides the offline
-# compiler and plan builder.
+# Code that depends on unstable NNSDK/custom-op APIs is shipped in a separate
+# prebuilt release package (x86_64, aarch64 and android64). The package is not
+# tracked in Git/LFS; extract it and point GGML_ADLA_PREBUILT_DIR at it (or
+# extract it to ggml/src/ggml-adla/prebuilt). On the host the runtime symbols
+# are exported by x86_64/libggml-adla-models.so, which also provides the
+# offline compiler and plan builder.
 #
 # Layout: include/ (shared headers), schema/ (FlatBuffers), graph/ (runtime),
-# prebuilt/ (release binaries). The glue below owns only the ggml backend/device/
-# buffer vtables, graph_compute() and CPU affinity.
+# prebuilt/ (external release package). The glue below owns only the ggml
+# backend/device/buffer vtables, graph_compute() and CPU affinity.
 
 set(GGML_ADLA_NNSDK_INCLUDE_DIR "" CACHE PATH "Directory containing the system NNSDK header nnsdk2.h")
 if(NOT GGML_ADLA_NNSDK_INCLUDE_DIR)
@@ -29,6 +30,15 @@ if(NOT GGML_ADLA_NNSDK_INCLUDE_DIR)
     message(FATAL_ERROR "ADLA: nnsdk2.h not found. Install the NNSDK release or set GGML_ADLA_NNSDK_INCLUDE_DIR.")
 endif()
 
+set(GGML_ADLA_PREBUILT_DIR "" CACHE PATH "Directory containing the extracted ADLA prebuilt package (x86_64, aarch64, android64)")
+if(NOT GGML_ADLA_PREBUILT_DIR)
+    if(DEFINED ENV{GGML_ADLA_PREBUILT_DIR} AND NOT "$ENV{GGML_ADLA_PREBUILT_DIR}" STREQUAL "")
+        set(GGML_ADLA_PREBUILT_DIR "$ENV{GGML_ADLA_PREBUILT_DIR}" CACHE PATH "Directory containing the extracted ADLA prebuilt package (x86_64, aarch64, android64)" FORCE)
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt")
+        set(GGML_ADLA_PREBUILT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt" CACHE PATH "Directory containing the extracted ADLA prebuilt package (x86_64, aarch64, android64)" FORCE)
+    endif()
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Android")
     set(_adla_is_board ON)
     set(_adla_prebuilt_arch android64)
@@ -40,7 +50,12 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
 else()
     set(_adla_is_board OFF)
     set(_adla_prebuilt_arch x86_64)
-    set(GGML_ADLA_MODELS_PREBUILT "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/x86_64/libggml-adla-models.so" CACHE FILEPATH "Host-only prebuilt libggml-adla-models.so (or its directory)")
+    if(GGML_ADLA_PREBUILT_DIR)
+        set(_adla_default_models "${GGML_ADLA_PREBUILT_DIR}/x86_64/libggml-adla-models.so")
+    else()
+        set(_adla_default_models "")
+    endif()
+    set(GGML_ADLA_MODELS_PREBUILT "${_adla_default_models}" CACHE FILEPATH "Host-only prebuilt libggml-adla-models.so (or its directory)")
 endif()
 if(_adla_is_board AND GGML_ADLA_MODELS_PREBUILT)
     message(FATAL_ERROR "ADLA: the board/Android runtime must not link the compiler/models library")
@@ -51,16 +66,21 @@ if(GGML_ADLA_MODELS_PREBUILT)
 endif()
 
 if(_adla_is_board)
+    if(GGML_ADLA_PREBUILT_DIR)
+        set(_adla_default_archive "${GGML_ADLA_PREBUILT_DIR}/${_adla_prebuilt_arch}/libggml-adla-internal.a")
+    else()
+        set(_adla_default_archive "")
+    endif()
     set(GGML_ADLA_INTERNAL_ARCHIVE
-        "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/${_adla_prebuilt_arch}/libggml-adla-internal.a"
+        "${_adla_default_archive}"
         CACHE FILEPATH "Prebuilt board archive with the NNSDK-dependent runtime code")
     if(NOT EXISTS "${GGML_ADLA_INTERNAL_ARCHIVE}")
-        message(FATAL_ERROR "ADLA: prebuilt internal archive not found: ${GGML_ADLA_INTERNAL_ARCHIVE}")
+        message(FATAL_ERROR "ADLA: prebuilt internal archive not found: ${GGML_ADLA_INTERNAL_ARCHIVE}. Download the ADLA prebuilt release package and set GGML_ADLA_PREBUILT_DIR (or extract it to ggml/src/ggml-adla/prebuilt).")
     endif()
 else()
     set(GGML_ADLA_INTERNAL_ARCHIVE "" CACHE FILEPATH "Unused on host: runtime symbols come from libggml-adla-models.so")
     if(NOT GGML_ADLA_MODELS_PREBUILT)
-        message(FATAL_ERROR "ADLA: host build needs the prebuilt libggml-adla-models.so (it exports the runtime symbols)")
+        message(FATAL_ERROR "ADLA: host build needs the prebuilt libggml-adla-models.so. Download the ADLA prebuilt release package and set GGML_ADLA_PREBUILT_DIR (or extract it to ggml/src/ggml-adla/prebuilt), or set GGML_ADLA_MODELS_PREBUILT.")
     endif()
 endif()
 
@@ -203,10 +223,12 @@ if(GGML_ADLA_MODELS_PREBUILT)
         endif()
         target_link_libraries(ggml-adla PUBLIC "${GGML_ADLA_COMPILER_LIB}")
     else()
+        set(_adla_compiler_hints "$ENV{ADLA_SDK_ROOT}/libs/x86_64-linux-gnu")
+        if(GGML_ADLA_PREBUILT_DIR)
+            list(APPEND _adla_compiler_hints "${GGML_ADLA_PREBUILT_DIR}/x86_64")
+        endif()
         find_library(_adla_compiler_lib NAMES compiler_adla
-            HINTS
-                "$ENV{ADLA_SDK_ROOT}/libs/x86_64-linux-gnu"
-                "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/x86_64")
+            HINTS ${_adla_compiler_hints})
         if(_adla_compiler_lib)
             target_link_libraries(ggml-adla PUBLIC "${_adla_compiler_lib}")
         else()

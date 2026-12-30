@@ -77,18 +77,24 @@ x86 上预生成的产物，本身不编译模型。
 ### 2.1 源码结构
 
 公开仓库从源码构建 ADLA backend glue、公共 graph/runtime 和 llama.cpp 工具；模型/plan
-编译器和依赖 NNSDK 的运行时以预编译库形式提供。
+编译器和依赖 NNSDK 的运行时以预编译库形式提供，放在单独的发布包中，**不在 Git 中**。
+
+从 release 页面下载 `amlnn-prebuilt-v0.7.0-aml.tar.gz` 并解压。可以把生成的
+`prebuilt/` 目录放到 `ggml/src/ggml-adla/prebuilt`（自动识别），也可以放在其他位置
+并通过 `-DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt` 指定。
 
 | 路径 | 内容 |
 |---|---|
 | `ggml/src/ggml-adla/` | backend glue、graph/runtime、FlatBuffers schema 与构建文件 |
-| `ggml/src/ggml-adla/prebuilt/x86_64/libggml-adla-models.so` | 主机编译器/plan 库及 runtime 符号 |
-| `ggml/src/ggml-adla/prebuilt/x86_64/libcompiler_adla.so` | ADLA Compiler3 库 |
-| `ggml/src/ggml-adla/prebuilt/aarch64/libggml-adla-internal.a` | 板端运行时归档 |
+| `prebuilt/x86_64/libggml-adla-models.so` | 主机编译器/plan 库及 runtime 符号（预编译发布包） |
+| `prebuilt/x86_64/libcompiler_adla.so` | ADLA Compiler3 库（预编译发布包） |
+| `prebuilt/aarch64/libggml-adla-internal.a` | Linux AArch64 板端运行时归档（预编译发布包） |
+| `prebuilt/android64/libggml-adla-internal.a` | Android arm64 板端运行时归档（预编译发布包） |
 | `tools/mtmd/adla_vision.{h,cpp}` | NPU vision tower 桥接 |
 
 x86 主机构建链接预编译的编译器/模型库，可编译模型；AArch64 板端构建只链接预编译
-运行时归档，执行预生成产物。板端运行时进程不得加载 `libcompiler_adla.so`。
+运行时归档，执行预生成产物；Android arm64 构建链接 Android 归档，CMake 按目标平台
+自动选择。板端运行时进程不得加载 `libcompiler_adla.so`。
 
 ### 2.2 构建准备
 
@@ -96,6 +102,8 @@ x86 主机构建链接预编译的编译器/模型库，可编译模型；AArch6
 - CMake 3.14 或更高版本、C/C++17 编译器和 Make/Ninja。
 - 模型格式：GGUF，量化权重支持 Q4_0、Q4_1、Q8_0；Q4_K 会转换为 Q4_1。
 - 磁盘空间：在 x86 主机编译时每个模型需要约 1–4 GB 临时空间。
+- ADLA 预编译发布包：release 页面的 `amlnn-prebuilt-v0.7.0-aml.tar.gz`，包含 x86_64 主机库、
+  Linux AArch64 与 Android arm64 运行时归档。
 - NNSDK v1.3.0：构建需要 `nnsdk2.h`；运行时库（`libnnsdk.so`、`libadla.so`）由板端镜像提供。
 - Vulkan SDK 组件：headers、loader 库、`glslc` 和 SPIRV-Headers。即使
   `-DGGML_VULKAN=OFF` 也需要，因为 ADLA backend 内部包含 Vulkan attention sink。
@@ -109,6 +117,7 @@ cmake -S . -B build-x86 \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_ADLA=ON \
     -DGGML_VULKAN=OFF \
+    -DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt \
     -DGGML_ADLA_NNSDK_INCLUDE_DIR=/path/to/nnsdk/include \
     -DVulkan_INCLUDE_DIR=/path/to/vulkan/include \
     -DVulkan_LIBRARY=/path/to/libvulkan.so.1 \
@@ -118,15 +127,16 @@ cmake -S . -B build-x86 \
 cmake --build build-x86 --target llama-cli llama-server llama-embedding llama-mtmd-cli -j
 ```
 
-主机构建会自动使用 `prebuilt/x86_64/libggml-adla-models.so` 和
-`libcompiler_adla.so`；若 CMake 未找到，可传 `-DGGML_ADLA_MODELS_PREBUILT=...` 或
-`-DGGML_ADLA_COMPILER_LIB=...`。如果 CMake 能从标准环境找到 Vulkan SDK，可省略 Vulkan
-相关变量。
+主机构建会自动使用 `${GGML_ADLA_PREBUILT_DIR}/x86_64/libggml-adla-models.so` 和
+`libcompiler_adla.so`。若把发布包解压到 `ggml/src/ggml-adla/prebuilt`，
+`GGML_ADLA_PREBUILT_DIR` 会被自动识别。若 CMake 仍未找到，可传
+`-DGGML_ADLA_MODELS_PREBUILT=...` 或 `-DGGML_ADLA_COMPILER_LIB=...`。如果 CMake 能从
+标准环境找到 Vulkan SDK，可省略 Vulkan 相关变量。
 
 运行主机工具时：
 
 ```sh
-export LD_LIBRARY_PATH=$PWD/build-x86/bin:$PWD/ggml/src/ggml-adla/prebuilt/x86_64:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$PWD/build-x86/bin:/path/to/prebuilt/x86_64:$LD_LIBRARY_PATH
 ```
 
 ### 2.4 AArch64 板端构建
@@ -138,6 +148,7 @@ cmake -S . -B build-arm \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_ADLA=ON \
     -DGGML_VULKAN=OFF \
+    -DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt \
     -DGGML_ADLA_NNSDK_INCLUDE_DIR=/path/to/nnsdk/include \
     -DGGML_ADLA_NNSDK_LIB=/path/to/libnnsdk.so \
     -DVulkan_INCLUDE_DIR=/path/to/vulkan/include \
@@ -148,8 +159,9 @@ cmake -S . -B build-arm \
 cmake --build build-arm --target llama-cli llama-server llama-embedding llama-mtmd-cli -j
 ```
 
-板端构建会自动选择 `prebuilt/aarch64/libggml-adla-internal.a`。`GGML_ADLA_NNSDK_LIB`
-可选，用于把运行时库路径写入 loader。板端不要设置 `GGML_ADLA_MODELS_PREBUILT`。
+板端构建会自动选择 `${GGML_ADLA_PREBUILT_DIR}/aarch64/libggml-adla-internal.a`。
+`GGML_ADLA_NNSDK_LIB` 可选，用于把运行时库路径写入 loader。板端不要设置
+`GGML_ADLA_MODELS_PREBUILT`。
 
 ### 2.5 交叉编译（x86_64 -> AArch64）
 
@@ -160,6 +172,7 @@ cmake -S . -B build-arm \
     -DGGML_NATIVE=OFF \
     -DGGML_ADLA=ON \
     -DGGML_VULKAN=OFF \
+    -DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt \
     -DGGML_ADLA_NNSDK_INCLUDE_DIR=/path/to/nnsdk/include \
     -DVulkan_INCLUDE_DIR=/path/to/aarch64/vulkan/include \
     -DVulkan_LIBRARY=/path/to/aarch64/libvulkan.so.1 \
@@ -172,15 +185,53 @@ cmake --build build-arm --target llama-cli llama-server llama-embedding llama-mt
 `Vulkan_LIBRARY` 必须是 AArch64 库或 stub；`glslc` 使用主机版本。构建会自动使用主机
 工具链运行 shader 生成器。
 
-### 2.6 CMake 选项
+### 2.6 Android arm64 构建
+
+预编译发布包包含 `android64/libggml-adla-internal.a`。当 `CMAKE_SYSTEM_NAME` 为
+`Android` 时，CMake 会自动选择它。以下示例使用 NDK r30：
+
+```sh
+NDK=/path/to/android-ndk-r30
+cmake -S . -B build-android \
+    -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-28 \
+    -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_NATIVE=OFF \
+    -DGGML_ADLA=ON \
+    -DGGML_VULKAN=OFF \
+    -DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt \
+    -DGGML_ADLA_NNSDK_INCLUDE_DIR=/path/to/nnsdk/include \
+    -DVulkan_INCLUDE_DIR=/path/to/vulkan/include \
+    -DVulkan_LIBRARY=$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/28/libvulkan.so \
+    -DVulkan_GLSLC_EXECUTABLE=/path/to/glslc \
+    -DSPIRV-Headers_DIR=/path/to/SPIRV-Headers
+
+cmake --build build-android --target llama-cli llama-server llama-mtmd-cli -j
+```
+
+说明：
+
+- NDK 不包含 `vulkan/vulkan.hpp`；`Vulkan_INCLUDE_DIR` 要指向主机 Vulkan SDK 的 include。
+  `vulkan/vulkan.h` 与 `libvulkan.so` 由 NDK sysroot 提供。
+- shared 构建需要 `ANDROID_ALLOW_UNDEFINED_SYMBOLS=ON`，因为
+  `ggml_backend_init_by_type` 在运行时由 `libggml.so` 解析。
+- 目标 Android 镜像必须提供 NNSDK 运行时（`libnnsdk.so`、`libadla.so`）；Android 构建不要
+  设置 `GGML_ADLA_MODELS_PREBUILT`，CMake 会拒绝。
+- OpenMP 会链接 NDK 的 `libomp.so`；需要随应用打包，或传入 `-DGGML_OPENMP=OFF`。
+
+### 2.7 CMake 选项
 
 | 选项 | 默认值 | 作用 |
 |---|---|---|
 | `GGML_ADLA` | `OFF` | 启用 ADLA backend |
+| `GGML_ADLA_PREBUILT_DIR` | 若存在 `ggml/src/ggml-adla/prebuilt` 则用它，否则用 `$GGML_ADLA_PREBUILT_DIR` | 解压后的预编译发布包根目录 |
 | `GGML_ADLA_NNSDK_INCLUDE_DIR` | 自动查找 | 包含 `nnsdk2.h` 的目录 |
 | `GGML_ADLA_NNSDK_LIB` | 空 | 可选的板端 `libnnsdk.so` 路径 |
-| `GGML_ADLA_MODELS_PREBUILT` | 主机默认 `prebuilt/x86_64/libggml-adla-models.so` | 主机编译器/模型库 |
-| `GGML_ADLA_COMPILER_LIB` | 自动查找 `prebuilt/x86_64/libcompiler_adla.so` | 主机 Compiler3 库 |
+| `GGML_ADLA_MODELS_PREBUILT` | 主机默认 `${GGML_ADLA_PREBUILT_DIR}/x86_64/libggml-adla-models.so` | 主机编译器/模型库 |
+| `GGML_ADLA_COMPILER_LIB` | 自动查找 `${GGML_ADLA_PREBUILT_DIR}/x86_64/libcompiler_adla.so` | 主机 Compiler3 库 |
+| `GGML_ADLA_INTERNAL_ARCHIVE` | 目标平台默认 `${GGML_ADLA_PREBUILT_DIR}/aarch64` 或 `android64` 归档 | 板端/Android 运行时归档 |
 | `GGML_ADLA_SCHEMA_GEN` | `OFF` | 用 `flatc` 重新生成 FlatBuffers headers（仅开发用） |
 | `GGML_VULKAN` | `OFF` | 保持关闭；内嵌 Vulkan sink 始终构建 |
 | `GGML_NATIVE` | 原生构建为 ON | 交叉编译设为 `OFF` |

@@ -80,7 +80,9 @@ model on its own.
 
 ### 2.1 Quick start
 
-[Download Prebuit binary](https://github.com/Amlogic-NN/amlnn-llama.cpp/releases/tag/v0.7.0-aml) 
+[Download prebuilt binaries](https://github.com/Amlogic-NN/amlnn-llama.cpp/releases/tag/v0.7.0-aml)
+
+Prebuilt ADLA libraries are distributed separately as `amlnn-prebuilt-v0.7.0-aml.tar.gz` on the same release page and are not tracked in Git. Source builds must extract this package to `ggml/src/ggml-adla/prebuilt` or pass its location with `-DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt`; see [Building and using the ADLA backend](docs/backend/ADLA.md).
 
 ```sh
 cd aarch64

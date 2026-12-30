@@ -11,20 +11,27 @@ the full Chinese guide is [ADLA_zh.md](ADLA_zh.md).
 
 The public tree builds the ADLA backend glue, the public graph/runtime and the
 llama.cpp tools from source. The model/plan compiler and the NNSDK-dependent
-runtime are shipped as prebuilt libraries.
+runtime are shipped in a separate prebuilt release package, not in Git.
+
+Download `amlnn-prebuilt-v0.7.0-aml.tar.gz` from the release page and extract
+it. Either place the resulting `prebuilt/` directory at
+`ggml/src/ggml-adla/prebuilt` (auto-detected), or keep it elsewhere and pass
+`-DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt`.
 
 | Path | Contents |
 |---|---|
 | `ggml/src/ggml-adla/` | backend glue, graph/runtime, FlatBuffers schema and build files |
-| `ggml/src/ggml-adla/prebuilt/x86_64/libggml-adla-models.so` | host compiler/plan library and runtime symbols |
-| `ggml/src/ggml-adla/prebuilt/x86_64/libcompiler_adla.so` | ADLA Compiler3 library |
-| `ggml/src/ggml-adla/prebuilt/aarch64/libggml-adla-internal.a` | board runtime archive |
+| `prebuilt/x86_64/libggml-adla-models.so` | host compiler/plan library and runtime symbols (release package) |
+| `prebuilt/x86_64/libcompiler_adla.so` | ADLA Compiler3 library (release package) |
+| `prebuilt/aarch64/libggml-adla-internal.a` | Linux AArch64 board runtime archive (release package) |
+| `prebuilt/android64/libggml-adla-internal.a` | Android arm64 board runtime archive (release package) |
 | `tools/mtmd/adla_vision.{h,cpp}` | NPU vision-tower bridge |
 
 The x86 host build links the prebuilt compiler/model library and can compile
-models. The AArch64 board build links the prebuilt runtime archive only and
-executes pre-generated artifacts. The compiler library
-(`libcompiler_adla.so`) must not be loaded in a board runtime process.
+models. The AArch64 board build links the Linux AArch64 runtime archive only
+and executes pre-generated artifacts. The Android arm64 build links the Android
+archive instead; CMake selects the archive by target platform. The compiler
+library (`libcompiler_adla.so`) must not be loaded in a board runtime process.
 
 ## 2. Prerequisites
 
@@ -34,6 +41,9 @@ executes pre-generated artifacts. The compiler library
 - Model formats: GGUF with Q4_0 / Q4_1 / Q8_0 weights; Q4_K is converted to
   Q4_1.
 - Disk space: 1-4 GB free on the x86 host per model while compiling.
+- ADLA prebuilt package: `amlnn-prebuilt-v0.7.0-aml.tar.gz` from the release
+  page. It contains the x86_64 host libraries and the Linux AArch64 and Android
+  arm64 runtime archives.
 - NNSDK v1.3.0: `nnsdk2.h` is needed at build time; the runtime libraries
   (`libnnsdk.so`, `libadla.so`) come from the board image.
 - Vulkan SDK components: headers, loader library, `glslc` and SPIRV-Headers.
@@ -52,6 +62,7 @@ cmake -S . -B build-x86 \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_ADLA=ON \
     -DGGML_VULKAN=OFF \
+    -DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt \
     -DGGML_ADLA_NNSDK_INCLUDE_DIR=/path/to/nnsdk/include \
     -DVulkan_INCLUDE_DIR=/path/to/vulkan/include \
     -DVulkan_LIBRARY=/path/to/libvulkan.so.1 \
@@ -61,8 +72,10 @@ cmake -S . -B build-x86 \
 cmake --build build-x86 --target llama-cli llama-server llama-embedding llama-mtmd-cli -j
 ```
 
-The host build uses `prebuilt/x86_64/libggml-adla-models.so` and
-`libcompiler_adla.so` automatically. If CMake does not find them, pass
+The host build uses `${GGML_ADLA_PREBUILT_DIR}/x86_64/libggml-adla-models.so`
+and `libcompiler_adla.so`. If the package was extracted to
+`ggml/src/ggml-adla/prebuilt`, `GGML_ADLA_PREBUILT_DIR` is detected
+automatically. If CMake still does not find them, pass
 `-DGGML_ADLA_MODELS_PREBUILT=...` or `-DGGML_ADLA_COMPILER_LIB=...`. The Vulkan
 variables can be omitted when CMake finds the Vulkan SDK through the standard
 environment.
@@ -70,7 +83,7 @@ environment.
 Run host tools with:
 
 ```sh
-export LD_LIBRARY_PATH=$PWD/build-x86/bin:$PWD/ggml/src/ggml-adla/prebuilt/x86_64:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$PWD/build-x86/bin:/path/to/prebuilt/x86_64:$LD_LIBRARY_PATH
 ```
 
 ### 3.2 Board build (AArch64)
@@ -82,6 +95,7 @@ cmake -S . -B build-arm \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_ADLA=ON \
     -DGGML_VULKAN=OFF \
+    -DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt \
     -DGGML_ADLA_NNSDK_INCLUDE_DIR=/path/to/nnsdk/include \
     -DGGML_ADLA_NNSDK_LIB=/path/to/libnnsdk.so \
     -DVulkan_INCLUDE_DIR=/path/to/vulkan/include \
@@ -92,7 +106,7 @@ cmake -S . -B build-arm \
 cmake --build build-arm --target llama-cli llama-server llama-embedding llama-mtmd-cli -j
 ```
 
-The board build selects `prebuilt/aarch64/libggml-adla-internal.a`
+The board build selects `${GGML_ADLA_PREBUILT_DIR}/aarch64/libggml-adla-internal.a`
 automatically. `GGML_ADLA_NNSDK_LIB` is optional; it bakes a runtime library
 path into the loader. Do not set `GGML_ADLA_MODELS_PREBUILT` for the board.
 
@@ -105,6 +119,7 @@ cmake -S . -B build-arm \
     -DGGML_NATIVE=OFF \
     -DGGML_ADLA=ON \
     -DGGML_VULKAN=OFF \
+    -DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt \
     -DGGML_ADLA_NNSDK_INCLUDE_DIR=/path/to/nnsdk/include \
     -DVulkan_INCLUDE_DIR=/path/to/aarch64/vulkan/include \
     -DVulkan_LIBRARY=/path/to/aarch64/libvulkan.so.1 \
@@ -117,15 +132,57 @@ cmake --build build-arm --target llama-cli llama-server llama-embedding llama-mt
 `Vulkan_LIBRARY` must be an AArch64 library or stub; `glslc` is a host tool.
 The build runs the shader generator with the host toolchain automatically.
 
-### 3.4 CMake options
+### 3.4 Android arm64 build
+
+The prebuilt package contains `android64/libggml-adla-internal.a`. CMake
+selects it automatically when `CMAKE_SYSTEM_NAME` is `Android`. Example with
+NDK r30:
+
+```sh
+NDK=/path/to/android-ndk-r30
+cmake -S . -B build-android \
+    -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-28 \
+    -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_NATIVE=OFF \
+    -DGGML_ADLA=ON \
+    -DGGML_VULKAN=OFF \
+    -DGGML_ADLA_PREBUILT_DIR=/path/to/prebuilt \
+    -DGGML_ADLA_NNSDK_INCLUDE_DIR=/path/to/nnsdk/include \
+    -DVulkan_INCLUDE_DIR=/path/to/vulkan/include \
+    -DVulkan_LIBRARY=$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/28/libvulkan.so \
+    -DVulkan_GLSLC_EXECUTABLE=/path/to/glslc \
+    -DSPIRV-Headers_DIR=/path/to/SPIRV-Headers
+
+cmake --build build-android --target llama-cli llama-server llama-mtmd-cli -j
+```
+
+Notes:
+
+- The NDK does not ship `vulkan/vulkan.hpp`; point `Vulkan_INCLUDE_DIR` at the
+  host Vulkan SDK include. The NDK sysroot provides `vulkan/vulkan.h` and
+  `libvulkan.so`.
+- `ANDROID_ALLOW_UNDEFINED_SYMBOLS=ON` is needed for the shared build because
+  `ggml_backend_init_by_type` is resolved from `libggml.so` at runtime.
+- The target Android image must provide the NNSDK runtime (`libnnsdk.so`,
+  `libadla.so`). Do not set `GGML_ADLA_MODELS_PREBUILT` for Android; CMake
+  rejects it.
+- OpenMP links the NDK `libomp.so`; package it with the app or pass
+  `-DGGML_OPENMP=OFF`.
+
+### 3.5 CMake options
 
 | Option | Default | Purpose |
 |---|---|---|
 | `GGML_ADLA` | `OFF` | enable the ADLA backend |
+| `GGML_ADLA_PREBUILT_DIR` | `ggml/src/ggml-adla/prebuilt` if present, else `$GGML_ADLA_PREBUILT_DIR` | extracted prebuilt package root |
 | `GGML_ADLA_NNSDK_INCLUDE_DIR` | auto-detect | directory containing `nnsdk2.h` |
 | `GGML_ADLA_NNSDK_LIB` | empty | optional board `libnnsdk.so` path |
-| `GGML_ADLA_MODELS_PREBUILT` | `prebuilt/x86_64/libggml-adla-models.so` on host | host compiler/model library |
-| `GGML_ADLA_COMPILER_LIB` | auto-detect `prebuilt/x86_64/libcompiler_adla.so` | host Compiler3 library |
+| `GGML_ADLA_MODELS_PREBUILT` | `${GGML_ADLA_PREBUILT_DIR}/x86_64/libggml-adla-models.so` on host | host compiler/model library |
+| `GGML_ADLA_COMPILER_LIB` | auto-detect `${GGML_ADLA_PREBUILT_DIR}/x86_64/libcompiler_adla.so` | host Compiler3 library |
+| `GGML_ADLA_INTERNAL_ARCHIVE` | `${GGML_ADLA_PREBUILT_DIR}/aarch64` or `android64` archive on target | board/Android runtime archive |
 | `GGML_ADLA_SCHEMA_GEN` | `OFF` | regenerate FlatBuffers headers with `flatc` (development only) |
 | `GGML_VULKAN` | `OFF` | leave off; the embedded Vulkan sink is always built |
 | `GGML_NATIVE` | ON for native builds | set `OFF` for cross builds |
